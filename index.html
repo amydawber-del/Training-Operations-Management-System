@@ -3221,6 +3221,7 @@ tr.ref-row:hover td, tr.ref-row:hover { background: var(--s-lavender) !important
     <div class="modal-body">
       <div class="warning-box warn" style="margin-bottom:16px;"><span>&#9888;&#65039;</span><span>This will move the enquiry to Completed. Undoable by an admin.</span></div>
       <div class="warning-box warn" id="cancelValueNote" style="display:none;margin-bottom:16px;"><span>&#163;</span><span id="cancelValueText"></span></div>
+      <div class="warning-box warn" id="cancelBookedNote" style="display:none;margin-bottom:16px;"><span>&#9993;</span><span>This will also tag Amy in #training-accounting-street to say a refund or credit note might be due (quoting the <b id="cancelBookedPolicyName"></b> cancellation policy), and raise a "Cancellation" ticket in HubSpot.</span></div>
       <div class="form-row">
         <label class="form-label required">Cancelled By</label>
         <input type="text" class="form-input" id="cancelledBy" placeholder="Who is cancelling this booking?" />
@@ -8624,6 +8625,89 @@ async function confirmEditBooking() {
   } catch(e) { showToast('Error updating booking', 'error'); }
 }
 
+// ===================== CANCELLATION: SLACK + HUBSPOT NOTIFICATION =====================
+// Cancellation policy for Street Hosted Open Training Days / HQ Open Events.
+// Keep in step with the wording in the Street Open Training Day booking form email.
+const OPEN_DAY_CANCELLATION_POLICY = [
+  'If you need to cancel your booking, the charges below apply:',
+  '- Cancelling 15 days or more before the training day: a charge of £15 + VAT per attendee.',
+  '- Cancelling within 14 days of the training day: the full invoice amount is payable, and this is non-refundable.'
+];
+
+// Open day / HQ open event bookings use the open day policy. Everything else uses the standard
+// training policy (BOOKING_CANCELLATION_POLICY, the same wording as the booking confirmation email).
+function isOpenDayBooking(r) {
+  return /open training|hosted training event|hq open|hq event/i.test(r.trainingOption || '');
+}
+
+// Whole days between today and the first booked training date (null if no date is recorded)
+function cancellationNoticeDays(r) {
+  const isos = (typeof getBookingDates === 'function' ? getBookingDates(r) : []).filter(Boolean).sort();
+  if(!isos.length) return null;
+  const first = new Date(isos[0] + 'T12:00:00');
+  const today = new Date(); today.setHours(12, 0, 0, 0);
+  return Math.round((first - today) / 86400000);
+}
+
+// Builds everything the backend needs to post the Slack message and raise the HubSpot ticket
+function buildCancellationNotification(r, oldValue, cancelledBy, reason) {
+  const company   = getCompanyName(r);
+  const openDay   = isOpenDayBooking(r);
+  const policyName = openDay ? 'Open Training Day / HQ Open Event cancellation policy' : 'Standard training cancellation policy';
+  const policyLines = openDay ? OPEN_DAY_CANCELLATION_POLICY : BOOKING_CANCELLATION_POLICY;
+  const dayLines  = (typeof draftBookingDateLines === 'function' ? draftBookingDateLines(r) : []);
+  const days      = r.trainingDays || 1;
+  const trainingDays = (dayLines.length ? dayLines.join('; ') : 'Date not recorded') + ' (' + days + ' day' + (days === 1 ? '' : 's') + ')';
+  const stakeholder = [r.contact, r.email ? '<' + r.email + '>' : ''].filter(Boolean).join(' ') || 'Not recorded';
+  const ref = r.referredBy;
+  const referredBy = ref && ref.name ? ref.name + (ref.team ? ' (' + ref.team + ')' : '') : 'Not recorded';
+  const hasValue = oldValue !== null && oldValue !== undefined && oldValue !== 0;
+  const originalValue = hasValue ? draftMoney(oldValue) : 'Not recorded';
+  const notice = cancellationNoticeDays(r);
+  const noticeText = notice === null ? 'Not available (no training date recorded)'
+    : (notice < 0 ? 'The first training date has already passed' : notice + ' day' + (notice === 1 ? '' : 's') + ' before the first training date');
+  const policyText = policyLines.join('\n');
+
+  const slackMessage =
+    '<@U0688PA99FU> a booking has been cancelled, so a refund or credit note might be due.\n\n' +
+    '*Client:* ' + company + '\n' +
+    '*Training type:* ' + (r.trainingOption || 'Not recorded') + '\n' +
+    '*Training day(s):* ' + trainingDays + '\n' +
+    '*Original invoice value (before cancellation):* ' + originalValue + '\n' +
+    '*Cancelled by:* ' + cancelledBy + '\n' +
+    '*Reason:* ' + reason + '\n' +
+    '*Notice given:* ' + noticeText + '\n\n' +
+    '*' + policyName + '*\n' +
+    policyLines.map(l => '> ' + l).join('\n');
+
+  const ticketContent =
+    'Client: ' + company + '\n' +
+    'Stakeholder: ' + stakeholder + '\n' +
+    'Referred by: ' + referredBy + '\n' +
+    'Training Day(s): ' + trainingDays + '\n' +
+    'Training type: ' + (r.trainingOption || 'Not recorded') + '\n' +
+    'Original invoice value (before cancellation): ' + originalValue + '\n' +
+    'Cancelled by: ' + cancelledBy + '\n' +
+    'Cancellation reason: ' + reason + '\n' +
+    'Notice given: ' + noticeText + '\n\n' +
+    policyName + ':\n' + policyText;
+
+  return { slackMessage, ticketSubject: company + ' - Cancellation', ticketContent };
+}
+
+// Sends the notification request to the backend. Never blocks the cancellation itself.
+async function sendCancellationNotification(info) {
+  const params = new URLSearchParams({
+    action:        'notifyCancellation',
+    slackMessage:  info.slackMessage,
+    ticketSubject: info.ticketSubject,
+    ticketContent: info.ticketContent,
+  });
+  const res  = await fetch(SCRIPT_URL + '?' + params.toString(), { method: 'GET', redirect: 'follow' });
+  const json = await res.json();
+  return json;
+}
+
 // ===================== CANCEL MODAL =====================
 function openCancelModal(idx) {
   const r = allData.find(x => x._idx === idx);
@@ -8638,6 +8722,13 @@ function openCancelModal(idx) {
     const hasVal = r.invoiceValue !== null && r.invoiceValue !== undefined && r.invoiceValue !== 0;
     valNote.style.display = hasVal ? '' : 'none';
     if(hasVal) document.getElementById('cancelValueText').textContent = 'This booking has an invoice value of ' + fmtMoney(r.invoiceValue) + '. It will be set to £0 in the spreadsheet so it no longer counts towards revenue.';
+  }
+  // Upcoming bookings also tag Amy in Slack and raise a HubSpot ticket
+  const bookedNote = document.getElementById('cancelBookedNote');
+  if(bookedNote) {
+    bookedNote.style.display = r.status === 'Booked' ? '' : 'none';
+    const pol = document.getElementById('cancelBookedPolicyName');
+    if(pol) pol.textContent = isOpenDayBooking(r) ? 'Open Training Day / HQ Open Event' : 'standard training';
   }
   document.getElementById('cancelOverlay').classList.add('open');
 }
@@ -8733,6 +8824,8 @@ function clearProvisionalDate() {
 
 async function confirmCancel() {
   if(!currentCancelRow) return;
+  const wasBooked = currentCancelRow.status === 'Booked'; // only upcoming bookings trigger the refund/ticket notification
+  const cancelRow = currentCancelRow;
   const reason      = document.getElementById('cancelReason').value.trim();
   const cancelledBy = document.getElementById('cancelledBy').value.trim();
   if(!cancelledBy) { showToast('Please confirm who is cancelling this booking', 'error'); return; }
@@ -8778,7 +8871,23 @@ async function confirmCancel() {
       notes:       'Cancelled by ' + cancelledBy + ': ' + reason + valueNote,
     });
     removeProvisionalForRow(currentCancelRow._rowNum);
-    showToast('Enquiry cancelled — Slack notified', 'success');
+    let notifyMsg = 'Enquiry cancelled — Slack notified';
+    let notifyType = 'success';
+    if(wasBooked) {
+      try {
+        const out = await sendCancellationNotification(buildCancellationNotification(cancelRow, oldValue, cancelledBy, reason));
+        if(out && out.success) {
+          notifyMsg = 'Booking cancelled — Amy tagged in Slack and HubSpot ticket raised';
+        } else {
+          notifyMsg = 'Booking cancelled, but the Slack message / HubSpot ticket may not have been sent' + (out && out.error ? ' (' + out.error + ')' : '') + '. Please check.';
+          notifyType = 'error';
+        }
+      } catch(e) {
+        notifyMsg = 'Booking cancelled, but the Slack message / HubSpot ticket could not be sent. Please raise them manually.';
+        notifyType = 'error';
+      }
+    }
+    showToast(notifyMsg, notifyType);
     closeCancelModal();
     await loadData();
   } catch(e) { showToast('Error cancelling', 'error'); }
