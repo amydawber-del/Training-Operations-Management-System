@@ -437,11 +437,13 @@ function verifyRs256_(signingInput, sigBytes, key) {
 }
 
 function modPow_(base, exp, mod) {
-  let result = 1n;
+  // BigInt() function calls rather than 1n literals: the Apps Script editor rejects the literal form.
+  const ZERO = BigInt(0), ONE = BigInt(1);
+  let result = ONE;
   base = base % mod;
-  while (exp > 0n) {
-    if (exp & 1n) result = (result * base) % mod;
-    exp >>= 1n;
+  while (exp > ZERO) {
+    if (exp & ONE) result = (result * base) % mod;
+    exp >>= ONE;
     base = (base * base) % mod;
   }
   return result;
